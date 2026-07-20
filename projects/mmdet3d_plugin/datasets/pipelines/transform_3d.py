@@ -250,7 +250,7 @@ class CustomCollect3D(object):
                             'img_norm_cfg', 'pcd_trans', 'sample_idx', 'prev_idx', 'next_idx',
                             'pcd_scale_factor', 'pcd_rotation', 'pts_filename',
                             'transformation_3d_flow', 'scene_token',
-                            'can_bus','lidar2global',
+                            'can_bus','lidar2global','ego2global',
                             'camera2ego','camera_intrinsics','img_aug_matrix','lidar2ego'
                             )):
         self.keys = keys

@@ -200,14 +200,16 @@ class MapTRHead(DETRHead):
     
     # @auto_fp16(apply_to=('mlvl_feats'))
     @force_fp32(apply_to=('mlvl_feats', 'prev_bev'))
-    def forward(self, mlvl_feats, lidar_feat, img_metas, prev_bev=None,  only_bev=False):
+    def forward(self, mlvl_feats, lidar_feat, img_metas, prev_bev=None,
+                prev_track_info=None, only_bev=False):
         """Forward function.
         Args:
             mlvl_feats (tuple[Tensor]): Features from the upstream
                 network, each is a 5D-tensor with shape
                 (B, N, C, H, W).
             prev_bev: previous bev featues
-            only_bev: only compute BEV features with encoder. 
+            prev_track_info (dict, optional): Track query cache from previous frame.
+            only_bev: only compute BEV features with encoder.
         Returns:
             all_cls_scores (Tensor): Outputs from the classification head, \
                 shape [nb_dec, bs, num_query, cls_out_channels]. Note \
@@ -220,12 +222,44 @@ class MapTRHead(DETRHead):
         bs, num_cam, _, _, _ = mlvl_feats[0].shape
         dtype = mlvl_feats[0].dtype
         # import pdb;pdb.set_trace()
+        prev_track_info = self._validate_track_memory(prev_track_info, bs, dtype)
         if self.query_embed_type == 'all_pts':
             object_query_embeds = self.query_embedding.weight.to(dtype)
+            N_detect = self.num_query
+            if prev_track_info is not None:
+                track_vec_count = prev_track_info['reference_points'].shape[0]
+                num_track_points = track_vec_count * self.num_pts_per_vec
+                N_detect = self.num_query - num_track_points
+                detect_query_embeds = self.query_embedding.weight[:N_detect].to(dtype)
+                track_query_embeds = torch.cat([
+                    self._track_reference_positional_encoding(
+                        prev_track_info['reference_points'].reshape(-1, 2).to(dtype)),
+                    prev_track_info['query'].reshape(-1, self.embed_dims).to(dtype),
+                ], dim=-1)
+                object_query_embeds = torch.cat([detect_query_embeds, track_query_embeds], dim=0)
         elif self.query_embed_type == 'instance_pts':
             pts_embeds = self.pts_embedding.weight.unsqueeze(0)
-            instance_embeds = self.instance_embedding.weight.unsqueeze(1)
-            object_query_embeds = (pts_embeds + instance_embeds).flatten(0, 1).to(dtype)
+            detect_vec_count = self.num_vec
+            if prev_track_info is not None:
+                # Every retained vector owns all of its point queries.  Mixing
+                # vector and point units here breaks decoder query/reference
+                # alignment for instance_pts embeddings.
+                track_vec_count = prev_track_info['query'].shape[0]
+                detect_vec_count = self.num_vec - track_vec_count
+            detect_instance_embeds = self.instance_embedding.weight[:detect_vec_count].unsqueeze(1)
+            detect_query_embeds = (pts_embeds + detect_instance_embeds).flatten(0, 1).to(dtype)
+            N_detect = detect_vec_count * self.num_pts_per_vec
+            if prev_track_info is not None:
+                track_query = prev_track_info['query'].reshape(-1, self.embed_dims).to(dtype)
+                track_reference_points = prev_track_info['reference_points'].reshape(-1, 2).to(dtype)
+                track_query_embeds = torch.cat([
+                    self._track_reference_positional_encoding(track_reference_points),
+                    track_query,
+                ], dim=-1)
+                object_query_embeds = torch.cat([detect_query_embeds, track_query_embeds], dim=0)
+
+        assert object_query_embeds.shape[0] == self.num_query
+
         if self.bev_embedding is not None:
             bev_queries = self.bev_embedding.weight.to(dtype)
 
@@ -264,7 +298,9 @@ class MapTRHead(DETRHead):
                 reg_branches=self.reg_branches if self.with_box_refine else None,  # noqa:E501
                 cls_branches=self.cls_branches if self.as_two_stage else None,
                 img_metas=img_metas,
-                prev_bev=prev_bev
+                prev_bev=prev_bev,
+                prev_track_info=prev_track_info,
+                N_detect=N_detect,
         )
 
         bev_embed, hs, init_reference, inter_references = outputs
@@ -311,12 +347,92 @@ class MapTRHead(DETRHead):
             'all_cls_scores': outputs_classes,
             'all_bbox_preds': outputs_coords,
             'all_pts_preds': outputs_pts_coords,
+            # These are intentionally exposed for scene-local query memory.
+            # The final references come from the last decoder refinement and
+            # remain normalized to the current ego BEV patch.
+            'decoder_hidden_states': hs,
+            'decoder_reference_points': inter_references[-1],
             'enc_cls_scores': None,
             'enc_bbox_preds': None,
             'enc_pts_preds': None
         }
 
         return outs
+
+    def _track_reference_positional_encoding(self, reference_points):
+        """Create a deterministic, parameter-free XY positional encoding.
+
+        Offline propagation is not part of the regular training graph, so this
+        encoding deliberately has no randomly initialized or checkpoint-only
+        parameters.  Coordinates are normalized to the current ego BEV patch.
+        """
+        if reference_points.shape[-1] != 2:
+            raise ValueError('track reference points must have a final dimension of 2.')
+        num_frequencies = (self.embed_dims + 3) // 4
+        frequency = torch.arange(
+            num_frequencies, device=reference_points.device,
+            dtype=reference_points.dtype)
+        frequency = (2.0 * torch.pi) * torch.pow(2.0, frequency)
+        angles = reference_points.unsqueeze(-1) * frequency
+        encoding = torch.cat([
+            angles[..., 0, :].sin(), angles[..., 0, :].cos(),
+            angles[..., 1, :].sin(), angles[..., 1, :].cos(),
+        ], dim=-1)
+        return encoding[..., :self.embed_dims]
+
+    def _validate_track_memory(self, track_memory, batch_size, dtype):
+        """Validate vector-level propagated state before decoder construction."""
+        if track_memory is None:
+            return None
+        if batch_size != 1:
+            raise ValueError(
+                'Vector query propagation requires batch_size=1. Use the '
+                'offline scene runner to process independent scenes safely.')
+        if not {'query', 'reference_points'} <= set(track_memory):
+            raise KeyError('track memory requires query and reference_points.')
+        query = track_memory['query']
+        reference_points = track_memory['reference_points']
+        if query.ndim != 3 or query.shape[1:] != (self.num_pts_per_vec, self.embed_dims):
+            raise ValueError('track query must have shape [K, num_pts_per_vec, embed_dims].')
+        if reference_points.shape != query.shape[:2] + (2,):
+            raise ValueError('track reference_points must have shape [K, num_pts_per_vec, 2].')
+        if query.shape[0] > self.num_vec:
+            raise ValueError('track vector count cannot exceed num_vec.')
+        if not torch.isfinite(reference_points).all():
+            raise ValueError('track reference_points must be finite.')
+        validated = dict(track_memory)
+        validated['query'] = query
+        validated['reference_points'] = reference_points.clamp(0.0, 1.0)
+        return validated
+
+    @torch.no_grad()
+    def build_track_memory(self, outs, max_track_vectors, detach=True):
+        """Select complete high-confidence vectors for the next scene frame.
+
+        The returned state is grouped as ``[K, num_pts_per_vec, ...]`` so a
+        caller cannot accidentally retain only a subset of a vector's points.
+        ``outs`` must correspond to a batch of one frame, as required by the
+        offline sequence runner.
+        """
+        if max_track_vectors <= 0:
+            return None
+        hidden_states = outs['decoder_hidden_states'][-1]
+        references = outs['decoder_reference_points']
+        cls_scores = outs['all_cls_scores'][-1]
+        if hidden_states.shape[0] != 1:
+            raise ValueError('Track memory selection requires batch_size=1.')
+        vector_scores = cls_scores[0].sigmoid().max(dim=-1).values
+        count = min(int(max_track_vectors), self.num_vec)
+        indices = torch.topk(vector_scores, k=count, sorted=True).indices
+        query = hidden_states[0].view(self.num_vec, self.num_pts_per_vec, self.embed_dims)[indices]
+        reference_points = references[0].view(self.num_vec, self.num_pts_per_vec, 2)[indices]
+        memory = {
+            'query': query.detach() if detach else query,
+            'reference_points': reference_points.detach() if detach else reference_points,
+            'scores': vector_scores[indices].detach() if detach else vector_scores[indices],
+        }
+        return memory
+
     def transform_box(self, pts, y_first=False):
         """
         Converting the points set into bounding box.

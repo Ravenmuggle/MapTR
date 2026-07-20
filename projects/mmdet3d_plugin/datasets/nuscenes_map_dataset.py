@@ -1198,7 +1198,40 @@ class CustomNuScenesLocalMapDataset(CustomNuScenesDataset):
         ego2global[:3, 3] = input_dict['ego2global_translation']
         lidar2global = ego2global @ lidar2ego
         input_dict['lidar2global'] = lidar2global
+        input_dict['ego2global'] = ego2global
         return input_dict
+
+    def get_scene_frames(self, scene_token):
+        """Return one scene's frame contracts in strict chronological order.
+
+        This lightweight accessor intentionally bypasses the random temporal
+        queue used by regular training.  Offline reconstruction must build its
+        own scene-local sequence rather than depend on DataLoader iteration
+        order.
+        """
+        frames = []
+        for index, info in enumerate(self.data_infos):
+            if info['scene_token'] != scene_token:
+                continue
+            contract = self.get_data_info(index)
+            frames.append({
+                'dataset_index': index,
+                'sample_idx': contract['sample_idx'],
+                'scene_token': contract['scene_token'],
+                'frame_idx': contract['frame_idx'],
+                'timestamp': contract['timestamp'],
+                'prev_idx': contract['prev_idx'],
+                'next_idx': contract['next_idx'],
+                'ego2global': contract['ego2global'].copy(),
+            })
+        frames.sort(key=lambda frame: (frame['frame_idx'], frame['timestamp']))
+        return frames
+
+    def iter_scene_frames(self):
+        """Yield deterministic scene contracts without materializing images."""
+        scene_tokens = sorted({info['scene_token'] for info in self.data_infos})
+        for scene_token in scene_tokens:
+            yield self.get_scene_frames(scene_token)
 
     def prepare_test_data(self, index):
         """Prepare data for testing.

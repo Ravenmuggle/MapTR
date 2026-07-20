@@ -122,7 +122,8 @@ class MapTR(MVXTwoStageDetector):
                           gt_labels_3d,
                           img_metas,
                           gt_bboxes_ignore=None,
-                          prev_bev=None):
+                          prev_bev=None,
+                          prev_track_info=None):
         """Forward function'
         Args:
             pts_feats (list[torch.Tensor]): Features of point cloud branch
@@ -134,12 +135,14 @@ class MapTR(MVXTwoStageDetector):
             gt_bboxes_ignore (list[torch.Tensor], optional): Ground truth
                 boxes to be ignored. Defaults to None.
             prev_bev (torch.Tensor, optional): BEV features of previous frame.
+            prev_track_info (dict, optional): Track query cache from previous frame.
         Returns:
             dict: Losses of each branch.
         """
 
         outs = self.pts_bbox_head(
-            pts_feats, lidar_feat, img_metas, prev_bev)
+            pts_feats, lidar_feat, img_metas, prev_bev,
+            prev_track_info=prev_track_info)
         loss_inputs = [gt_bboxes_3d, gt_labels_3d, outs]
         losses = self.pts_bbox_head.loss(*loss_inputs, img_metas=img_metas)
         return losses
@@ -276,10 +279,16 @@ class MapTR(MVXTwoStageDetector):
         if not img_metas[0]['prev_bev_exists']:
             prev_bev = None
         img_feats = self.extract_feat(img=img, img_metas=img_metas)
+
+        # Training batches are independently sampled and may contain multiple
+        # scenes.  Never retain query state on the module across iterations;
+        # bidirectional propagation is performed by the dedicated offline
+        # scene runner, which owns a scene-local memory object.
         losses = dict()
         losses_pts = self.forward_pts_train(img_feats, lidar_feat, gt_bboxes_3d,
                                             gt_labels_3d, img_metas,
-                                            gt_bboxes_ignore, prev_bev)
+                                            gt_bboxes_ignore, prev_bev,
+                                            prev_track_info=None)
 
         losses.update(losses_pts)
         return losses
@@ -347,6 +356,43 @@ class MapTR(MVXTwoStageDetector):
             result_dict['attrs_3d'] = attrs.cpu()
 
         return result_dict
+    def build_offline_scene_mapper(self, max_track_vectors=20, fusion=None,
+                                   score_threshold=0.05):
+        """Create a scene-local bidirectional reconstruction runner.
+
+        The caller supplies a single-frame inference callback to the returned
+        runner.  Keeping image loading and batching outside this method makes
+        the runner usable with both vision-only and sensor-fusion MapTR.
+        """
+        from projects.mmdet3d_plugin.maptr.offline import OfflineSceneMapper
+        return OfflineSceneMapper(
+            self.pts_bbox_head,
+            max_track_vectors=max_track_vectors,
+            fusion=fusion,
+            score_threshold=score_threshold)
+
+    @torch.no_grad()
+    def offline_forward_frame(self, img, img_metas, points=None,
+                              track_memory=None):
+        """Return raw MapTR head outputs for one offline scene frame.
+
+        Unlike :meth:`forward_test`, this deliberately does not mutate
+        ``prev_frame_info``. Query memory is explicitly supplied by and
+        returned to :class:`OfflineSceneMapper`, which keeps it scoped to one
+        forward or backward pass of one scene.
+        """
+        if not isinstance(img_metas, list) or len(img_metas) != 1:
+            raise ValueError('Offline inference requires exactly one img_meta.')
+        lidar_feat = None
+        if self.modality == 'fusion':
+            if points is None:
+                raise ValueError('Fusion offline inference requires points.')
+            lidar_feat = self.extract_lidar_feat(points)
+        img_feats = self.extract_feat(img=img, img_metas=img_metas)
+        return self.pts_bbox_head(
+            img_feats, lidar_feat, img_metas, prev_bev=None,
+            prev_track_info=track_memory)
+
     def simple_test_pts(self, x, lidar_feat, img_metas, prev_bev=None, rescale=False):
         """Test function"""
         outs = self.pts_bbox_head(x, lidar_feat, img_metas, prev_bev=prev_bev)

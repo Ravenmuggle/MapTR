@@ -49,6 +49,19 @@ bev_h_ = 200
 bev_w_ = 100
 queue_length = 1 # each sequence contains `queue_length` frames.
 
+# Used exclusively by tools/maptr/offline_scene_infer.py.  Normal training and
+# standard per-frame evaluation ignore this block.
+offline_scene_mapping = dict(
+    max_track_vectors=20,
+    score_threshold=0.05,
+    fusion=dict(
+        chamfer_threshold=1.0,
+        bbox_margin=2.0,
+        num_resample_points=64,
+        min_score=0.05,
+    ),
+)
+
 model = dict(
     type='MapTR',
     use_grid_mask=True,

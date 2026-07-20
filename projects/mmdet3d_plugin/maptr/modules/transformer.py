@@ -276,6 +276,8 @@ class MapTRPerceptionTransformer(BaseModule):
                 reg_branches=None,
                 cls_branches=None,
                 prev_bev=None,
+                prev_track_info=None,
+                N_detect=None,
                 **kwargs):
         """Forward function for `Detr3DTransformer`.
         Args:
@@ -289,6 +291,8 @@ class MapTRPerceptionTransformer(BaseModule):
             reg_branches (obj:`nn.ModuleList`): Regression heads for
                 feature maps from each decoder layer. Only would
                 be passed when `with_box_refine` is True. Default to None.
+            prev_track_info (dict, optional): Track query cache from previous frame.
+            N_detect (int, optional): Number of detect queries (used with track queries).
         Returns:
             tuple[Tensor]: results of decoder containing the following tensor.
                 - bev_embed: BEV features
@@ -330,8 +334,21 @@ class MapTRPerceptionTransformer(BaseModule):
             object_query_embed, self.embed_dims, dim=1)
         query_pos = query_pos.unsqueeze(0).expand(bs, -1, -1)
         query = query.unsqueeze(0).expand(bs, -1, -1)
-        reference_points = self.reference_points(query_pos)
-        reference_points = reference_points.sigmoid()
+
+        # ``N_detect`` is measured in point-query units.  The head guarantees
+        # that propagated vectors are expanded into complete point groups, so
+        # this concatenation is always aligned with ``object_query_embed``.
+        if prev_track_info is not None and N_detect is not None:
+            detect_query_pos = query_pos[:, :N_detect, :]
+            detect_ref_pts = self.reference_points(detect_query_pos).sigmoid()
+            track_ref_pts = prev_track_info['reference_points'].reshape(-1, 2)
+            track_ref_pts = track_ref_pts.unsqueeze(0).expand(bs, -1, -1)
+            reference_points = torch.cat([detect_ref_pts, track_ref_pts], dim=1)
+        else:
+            reference_points = self.reference_points(query_pos).sigmoid()
+        if reference_points.shape[1] != object_query_embed.shape[0]:
+            raise ValueError('Decoder query and reference-point counts must match.')
+
         init_reference_out = reference_points
 
         query = query.permute(1, 0, 2)
